@@ -123,7 +123,7 @@ const $ = id => document.getElementById(id);
 let state = 'stopped', generation = null, rfb = null, connecting = false;
 let busy = false, connected = false, statusTimer = null, connectionVersion = 0;
 let connectTimer = null, retryTimer = null, attempts = 0, desktopBusy = false;
-const MAX_ATTEMPTS = 3, CONNECT_TIMEOUT = 25000;
+const MAX_ATTEMPTS = 3, CONNECT_TIMEOUT = 70000;
 const setMessage = msg => { $('message').textContent=msg; };
 const clipMessage = msg => { $('clipboard-message').textContent=msg; };
 const emptyMessage = (title,detail) => {
@@ -204,7 +204,7 @@ async function connect(){
   if(state!=='running'||connecting||connected||!generation||busy)return;
   connecting=true;attempts++;controls();
   const version=++connectionVersion, current=generation;
-  emptyMessage('Connecting to Chromium…','Establishing the remote screen (attempt '+attempts+' of '+MAX_ATTEMPTS+').');
+  emptyMessage('Connecting to Chromium…','Waiting for the cloud display (attempt '+attempts+' of '+MAX_ATTEMPTS+'). This can take up to 70 seconds on a free instance.');
   connectTimer=setTimeout(()=>connectionFailure(version,'Connection timed out.'),CONNECT_TIMEOUT);
   try{
     const {default:RFB}=await import('/novnc/core/rfb.js');
@@ -281,7 +281,7 @@ async function change(action){
   controls();
   emptyMessage(action==='stop'?'Stopping browser…':'Starting a fresh browser…','Please wait.');
   try{
-    const data=await api('/api/browser/'+action,'POST',{},60000);
+    const data=await api('/api/browser/'+action,'POST',{},90000);
     busy=false;generation=null;updateStatus(data);
   }catch(error){
     busy=false;setMessage(error.message);

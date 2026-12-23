@@ -15,6 +15,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 import time
 from urllib.parse import quote, urlsplit
 
@@ -30,6 +31,7 @@ SCREEN_HEIGHT = 640
 MAX_CLIPBOARD_BYTES = 64 * 1024
 SESSION_SECONDS = 12 * 3600
 VNC_PORT = 5901
+VNC_BANNER_TIMEOUT = 50
 RFB_BANNER = re.compile(rb"RFB [0-9]{3}\.[0-9]{3}\n")
 DISPLAY = ":99"
 COOKIE = "cloud_browser_session"
@@ -82,6 +84,76 @@ class Browser:
         self.processes.append(process)
         return process
 
+    async def run_as_browser(self, code, *args, timeout=12):
+        # Render may remove CAP_KILL: even a root process then cannot signal a
+        # process owned by a different uid. Use a fixed, credential-free helper
+        # running as the SAME dedicated uid as the graphical processes.
+        if UID == 0 or os.geteuid() != 0:
+            raise RuntimeError("A separate nonroot browser user is required.")
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-c", code, *map(str, args),
+            user=UID, group=GID, extra_groups=[], cwd="/",
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+            stderr=None,
+        )
+        # Helpers have bounded loops and no browser-supplied command text.
+        code = await asyncio.wait_for(child.wait(), timeout)
+        if code != 0:
+            raise RuntimeError("Browser cleanup helper failed (exit %s)." % code)
+
+    async def signal_browser_group(self, pid, sig):
+        try:
+            os.killpg(pid, sig)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            await self.run_as_browser(
+                "import os,sys\ntry: os.killpg(int(sys.argv[1]),int(sys.argv[2]))"
+                "\nexcept ProcessLookupError: pass\n", pid, int(sig))
+
+    async def sweep_browser_processes(self):
+        # All browser workers (including orphaned Chromium and clipboard
+        # processes) use a dedicated uid. Drop privileges before killing them.
+        # Inspect the real UID in /proc/status, exclude ourselves and zombies,
+        # and fail closed if a live process survives instead of deleting data.
+        await self.run_as_browser("""
+import os, signal, time
+from pathlib import Path
+uid = os.getuid()
+me = os.getpid()
+def live():
+    result = []
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdecimal() or int(entry.name) == me:
+            continue
+        try:
+            lines = (entry / 'status').read_text().splitlines()
+            fields = {line.split(':', 1)[0]: line.split(':', 1)[1].strip()
+                      for line in lines if ':' in line}
+            if int(fields['Uid'].split()[0]) == uid and fields['State'][0] not in 'ZX':
+                result.append(int(entry.name))
+        except (FileNotFoundError, ProcessLookupError, PermissionError, KeyError, IndexError):
+            continue
+    return result
+def send(pid, sig):
+    try: os.kill(pid, sig)
+    except ProcessLookupError: pass
+for pid in live():
+    send(pid, signal.SIGTERM)
+time.sleep(0.3)
+end = time.monotonic() + 4
+while True:
+    remaining = live()
+    if not remaining:
+        break
+    if time.monotonic() >= end:
+        raise RuntimeError('Browser processes still alive after cleanup')
+    for pid in remaining:
+        send(pid, signal.SIGKILL)
+    time.sleep(0.2)
+""")
+
     async def run_desktop(self, args, input_data=None, output_limit=65536,
                           capture=False, timeout=6):
         """Run only fixed, allowlisted X commands, as the disposable browser user."""
@@ -120,8 +192,10 @@ class Browser:
             return await asyncio.wait_for(exchange(), timeout)
         except BaseException:
             if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+                try:
+                    await self.signal_browser_group(proc.pid, signal.SIGKILL)
+                except Exception:
+                    LOG.exception("Could not terminate desktop command; Reset or Stop browser.")
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(proc.wait(), 1)
             raise
@@ -184,17 +258,16 @@ class Browser:
         raise RuntimeError(name + " did not become ready in time.")
 
     @staticmethod
-    def vnc_ready():
+    def vnc_ready(flag):
+        # x11vnc writes PORT= once its real listener is initialized. Do not
+        # create short-lived TCP probes; they can clog a slow instance and
+        # cause libvncserver's WebSocket autodetection to report errors.
         try:
-            with socket.create_connection(("127.0.0.1", VNC_PORT), timeout=0.4) as conn:
-                conn.settimeout(0.5)
-                banner = bytearray()
-                while len(banner) < 12:
-                    part = conn.recv(12 - len(banner))
-                    if not part:
-                        return False
-                    banner.extend(part)
-                return RFB_BANNER.fullmatch(banner) is not None
+            fd = os.open(flag, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as source:
+                info = os.fstat(source.fileno())
+                return (stat.S_ISREG(info.st_mode) and info.st_uid == UID
+                        and source.read(64).strip() == f"PORT={VNC_PORT}".encode())
         except OSError:
             return False
 
@@ -257,7 +330,7 @@ class Browser:
                 "-nolisten", "tcp", "-ac"
             ], env)
             await self.wait_for(lambda: Path("/tmp/.X11-unix/X99").exists(),
-                                desktop, "Virtual X display")
+                                desktop, "Virtual X display", timeout=30)
             wm = self.spawn(["openbox", "--sm-disable"], env)
             await asyncio.sleep(0.3)
             if wm.poll() is not None:
@@ -282,14 +355,17 @@ class Browser:
                 raise RuntimeError("Chromium exited. Check memory and sandbox settings.")
             # Keep the VNC server on loopback only. The public endpoint is the
             # authenticated application WebSocket, never the raw VNC port.
+            flag = directory / "runtime" / "vnc-ready"
             screen = self.spawn([
                 "x11vnc", "-norc", "-display", DISPLAY, "-localhost",
-                "-listen", "127.0.0.1", "-rfbport", str(VNC_PORT),
+                "-listen", "127.0.0.1", "-no6", "-noipv6", "-nolookup",
+                "-rfbport", str(VNC_PORT), "-flag", str(flag),
                 "-nopw", "-forever", "-shared", "-noxdamage",
-                "-wait", "30", "-defer", "30"
+                "-wait", "50", "-defer", "50"
             ], env)
-            await self.wait_for(self.vnc_ready, screen, "VNC protocol handshake")
-            LOG.info("x11vnc ready: received a valid RFB version banner on loopback.")
+            await self.wait_for(lambda: self.vnc_ready(flag), screen,
+                                "x11vnc listener readiness", timeout=35)
+            LOG.info("x11vnc listener ready on loopback; waiting for a real viewer.")
             self.state = "running"
             self.reason = "Fresh browser is running. Open a website or connect to the screen."
             LOG.info("Browser started")
@@ -305,27 +381,19 @@ class Browser:
             with contextlib.suppress(Exception):
                 await ws.close(code=1000, message=b"Browser session ended")
         self.sockets.clear()
-        for proc in reversed(self.processes):
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGTERM)
-        await asyncio.sleep(0.2)
-        for proc in reversed(self.processes):
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=1)
-        self.processes.clear()
-        # Chromium can spawn descendants in other groups. The dedicated browser
-        # UID is used only for this disposable desktop.
-        if os.geteuid() == 0:
-            for proc in Path("/proc").iterdir():
-                if not proc.name.isdecimal():
-                    continue
-                try:
-                    if proc.stat().st_uid == UID:
-                        os.kill(int(proc.name), signal.SIGKILL)
-                except (ProcessLookupError, FileNotFoundError, PermissionError):
-                    pass
+        try:
+            if self.processes or self.directory:
+                await self.sweep_browser_processes()
+            for proc in self.processes:
+                # Reap direct children without blocking the event loop.
+                await asyncio.to_thread(proc.wait, 3)
+            self.processes.clear()
+        except Exception:
+            LOG.exception("Browser process cleanup failed")
+            self.state = "error"
+            self.reason = "Browser processes could not be stopped. Restart the hosting service."
+            self.generation = None
+            return
         # The virtual X server may leave its fixed display lock/socket.
         # This container is dedicated to one display.
         for stale in (Path("/tmp/.X99-lock"), Path("/tmp/.X11-unix/X99")):
@@ -576,29 +644,45 @@ async def vnc(request):
     relay = None
     sent = received = 0
     upgraded = False
+    upstream_ready = False
+    upstream_ended = False
     reason = "viewer closed"
     started = now()
 
     async def send_to_viewer():
-        nonlocal sent, reason
+        nonlocal sent, reason, upstream_ready, upstream_ended
         try:
-            while not ws.closed:
-                data = await reader.read(65536)
-                if not data:
-                    reason = "local VNC server closed TCP stream"
-                    LOG.warning("VNC upstream ended (to viewer=%s, from viewer=%s bytes)", sent, received)
-                    break
-                await ws.send_bytes(data)
-                sent += len(data)
+            banner = await asyncio.wait_for(reader.readexactly(12),
+                                            timeout=VNC_BANNER_TIMEOUT)
+            if RFB_BANNER.fullmatch(banner) is None:
+                reason = "invalid local VNC protocol"
+                LOG.warning("Local VNC server returned invalid protocol banner")
+            else:
+                upstream_ready = True
+                await ws.send_bytes(banner)
+                sent = len(banner)
+                LOG.info("VNC handshake received: %s after %.2fs",
+                         banner.decode("ascii").strip(), now() - started)
+                while not ws.closed:
+                    data = await reader.read(65536)
+                    if not data:
+                        reason = "local VNC server closed TCP stream"
+                        break
+                    await ws.send_bytes(data)
+                    sent += len(data)
         except asyncio.CancelledError:
             raise
+        except asyncio.IncompleteReadError as exc:
+            reason = "local VNC server closed before version banner"
+            LOG.warning("%s (%s of 12 bytes)", reason, len(exc.partial))
+        except asyncio.TimeoutError:
+            reason = "local VNC version banner timed out"
+            LOG.warning("%s after %ss", reason, VNC_BANNER_TIMEOUT)
         except Exception as exc:
             reason = "VNC-to-WebSocket relay failed"
             LOG.warning("VNC-to-WebSocket relay failed: %s: %s",
                         type(exc).__name__, exc)
-        # Don't close from a cancelled relay: resetting or closing a viewer is
-        # handled by the request task. On upstream EOF, aiohttp permits a close
-        # from the relay task and wakes the WebSocket reader.
+        upstream_ended = True
         if not ws.closed:
             with contextlib.suppress(Exception):
                 await ws.close(code=1001, message=b"Local screen stream ended")
@@ -606,26 +690,12 @@ async def vnc(request):
     try:
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection("127.0.0.1", VNC_PORT), timeout=5)
+                asyncio.open_connection("127.0.0.1", VNC_PORT), timeout=8)
             sock = writer.get_extra_info("socket")
             if sock is not None:
                 with contextlib.suppress(OSError):
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            # RFB starts with a 12-byte server version. Verify it BEFORE
-            # upgrading the browser to WebSocket so "connected" never means
-            # just that a TCP port accepted a connection.
-            banner = await asyncio.wait_for(reader.readexactly(12), timeout=8)
-            if RFB_BANNER.fullmatch(banner) is None:
-                LOG.warning("Local VNC server returned invalid protocol banner")
-                raise web.HTTPServiceUnavailable(text="Invalid local VNC protocol.")
-        except asyncio.IncompleteReadError as exc:
-            LOG.warning("Local VNC server closed before version banner (%s of 12 bytes)",
-                        len(exc.partial))
-            raise web.HTTPServiceUnavailable(text="Local VNC server closed during handshake.")
-        except asyncio.TimeoutError:
-            LOG.warning("Local VNC connection or version banner timed out")
-            raise web.HTTPServiceUnavailable(text="Local VNC connection timed out.")
-        except OSError as exc:
+        except (OSError, asyncio.TimeoutError) as exc:
             LOG.warning("Local VNC TCP connection failed: %s", type(exc).__name__)
             raise web.HTTPServiceUnavailable(text="Screen streaming unavailable.")
 
@@ -633,6 +703,9 @@ async def vnc(request):
                 requested_generation != B.generation):
             raise web.HTTPConflict(text="Browser session changed.")
 
+        # Upgrade immediately after the TCP connection, not after the slow
+        # RFB banner. The authenticated viewer may wait up to 50 seconds for
+        # the banner while the HTTP handler remains responsive to close/reset.
         await ws.prepare(request)
         upgraded = True
         if (not session(request) or B.state != "running" or
@@ -640,16 +713,16 @@ async def vnc(request):
             reason = "session changed during upgrade"
             return ws
         B.sockets.add(ws)
-        LOG.info("Screen viewer connected; upstream protocol %s", banner.decode("ascii").strip())
-        await ws.send_bytes(banner)
-        sent = len(banner)
+        LOG.info("Screen WebSocket connected; waiting for local VNC handshake.")
         relay = asyncio.create_task(send_to_viewer())
 
-        # IMPORTANT: receive in the request handler task, not a detached task.
-        # An explicit receive loop preserves the client's close/error details.
         while not ws.closed:
             message = await ws.receive()
             if message.type == WSMsgType.BINARY:
+                if not upstream_ready:
+                    reason = "viewer sent RFB data before server banner"
+                    await ws.close(code=1002, message=b"Await VNC version banner")
+                    break
                 writer.write(message.data)
                 await writer.drain()
                 received += len(message.data)
@@ -683,7 +756,7 @@ async def vnc(request):
         try:
             if relay is not None:
                 if not relay.done():
-                    if reason == "local VNC server closed TCP stream":
+                    if upstream_ended:
                         # Give the upstream-initiated close handshake time to finish.
                         with contextlib.suppress(Exception):
                             await asyncio.wait_for(asyncio.shield(relay), timeout=2.5)
