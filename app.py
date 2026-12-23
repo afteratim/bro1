@@ -48,6 +48,54 @@ def equal(a, b):
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
+def prepare_session_environment(directory):
+    """Initialize only a newly created, private session directory.
+
+    The supervisor creates a fresh directory on each Start/Reset. Chromium and
+    desktop utilities share this environment; standard XDG data never falls
+    back to a permanent browser user's home or configuration directories.
+    """
+    home = directory / "home"
+    paths = {
+        "HOME": home,
+        "XDG_CONFIG_HOME": directory / "config",
+        "XDG_DATA_HOME": directory / "data",
+        "XDG_STATE_HOME": directory / "state",
+        "XDG_RUNTIME_DIR": directory / "runtime",
+        "XDG_CACHE_HOME": directory / "cache",
+        "TMPDIR": directory / "tmp",
+    }
+    for path in [*paths.values(), directory / "profile",
+                 directory / "profile/Default", directory / "downloads"]:
+        path.mkdir(mode=0o700)
+        os.chown(path, UID, GID)
+    prefs = directory / "profile/Default/Preferences"
+    prefs.write_text(json.dumps({
+        "download": {
+            "default_directory": str(directory / "downloads"),
+            "prompt_for_download": False,
+            "directory_upgrade": True
+        },
+        "savefile": {"default_directory": str(directory / "downloads")},
+        "profile": {"default_content_setting_values": {"notifications": 2}},
+        "browser": {"check_default_browser": False}
+    }))
+    os.chown(prefs, UID, GID)
+    os.chmod(prefs, 0o600)
+    # Honor the same downloads folder in desktop file-picker dialogs.
+    user_dirs = paths["XDG_CONFIG_HOME"] / "user-dirs.dirs"
+    user_dirs.write_text("XDG_DOWNLOAD_DIR=" + json.dumps(str(directory / "downloads")) + "\n")
+    os.chown(user_dirs, UID, GID)
+    os.chmod(user_dirs, 0o600)
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
+        "USER": "browser", "LOGNAME": "browser", "DISPLAY": DISPLAY,
+        **{key: str(value) for key, value in paths.items()},
+    }
+    env["TMP"] = env["TEMP"] = env["TMPDIR"]
+    return env
+
+
 class Browser:
     def __init__(self):
         self.lock = asyncio.Lock()
@@ -273,7 +321,7 @@ while True:
 
     async def start(self):
         async with self.lock:
-            if self.state == "running":
+            if self.state in ("running", "error"):
                 return self.status()
             return await self._start_locked()
 
@@ -293,35 +341,13 @@ while True:
         self.state = "starting"
         self.reason = "Starting a fresh browser..."
         self.generation = secrets.token_urlsafe(16)
-        self.directory = STATE / self.generation
         try:
-            directory = self.directory
-            for path in (directory, directory / "home", directory / "profile",
-                         directory / "profile/Default", directory / "downloads",
-                         directory / "runtime", directory / "cache", directory / "tmp"):
-                path.mkdir(mode=0o700)
-                os.chown(path, UID, GID)
-            prefs = directory / "profile/Default/Preferences"
-            prefs.write_text(json.dumps({
-                "download": {
-                    "default_directory": str(directory / "downloads"),
-                    "prompt_for_download": False,
-                    "directory_upgrade": True
-                },
-                "savefile": {"default_directory": str(directory / "downloads")},
-                "profile": {"default_content_setting_values": {"notifications": 2}},
-                "browser": {"check_default_browser": False}
-            }))
-            os.chown(prefs, UID, GID)
-            os.chmod(prefs, 0o600)
-            env = {
-                "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8",
-                "HOME": str(directory / "home"), "USER": "browser",
-                "LOGNAME": "browser", "DISPLAY": DISPLAY,
-                "XDG_RUNTIME_DIR": str(directory / "runtime"),
-                "XDG_CACHE_HOME": str(directory / "cache"),
-                "TMPDIR": str(directory / "tmp"),
-            }
+            directory = STATE / self.generation
+            # Create atomically, with no reuse of an existing directory.
+            directory.mkdir(mode=0o700)
+            self.directory = directory
+            os.chown(directory, UID, GID)
+            env = prepare_session_environment(directory)
             self.env = env
             # Restore the V1 Xvfb/x11vnc display engine. Chromium, URL controls
             # and clipboard still run as the dedicated disposable browser user.
@@ -376,6 +402,10 @@ while True:
 
     async def _stop_locked(self, reason):
         self.state = "stopping"
+        self.reason = "Stopping and deleting the previous browser session."
+        # Immediately invalidate the old generation. In-flight download streams
+        # must not continue reading from the old session during teardown.
+        self.generation = None
         # Disconnect old viewers before terminating processes and deleting data.
         for ws in tuple(self.sockets):
             with contextlib.suppress(Exception):
@@ -394,23 +424,35 @@ while True:
             self.reason = "Browser processes could not be stopped. Restart the hosting service."
             self.generation = None
             return
-        # The virtual X server may leave its fixed display lock/socket.
-        # This container is dedicated to one display.
-        for stale in (Path("/tmp/.X99-lock"), Path("/tmp/.X11-unix/X99")):
-            with contextlib.suppress(FileNotFoundError, PermissionError):
-                stale.unlink()
+        # Remove only the dedicated virtual display's known artifacts, never
+        # global /tmp contents. A restricted root process might need the same
+        # UID helper to remove browser-owned files from a sticky directory.
         self.env = None
-        if self.directory:
-            try:
-                shutil.rmtree(self.directory)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                LOG.exception("Session directory cleanup failed")
-                self.state = "error"
-                self.reason = "Cleanup failed. Restart the hosting service before using again."
-                self.generation = None
-                return
+        try:
+            for stale in (Path("/tmp/.X99-lock"), Path("/tmp/.X11-unix/X99")):
+                try:
+                    stale.unlink()
+                except FileNotFoundError:
+                    pass
+                except PermissionError:
+                    await self.run_as_browser(
+                        "from pathlib import Path\nimport sys\n"
+                        "Path(sys.argv[1]).unlink(missing_ok=True)\n", str(stale))
+                if os.path.lexists(stale):
+                    raise RuntimeError("Virtual display cleanup could not be verified.")
+            if self.directory:
+                try:
+                    shutil.rmtree(self.directory)
+                except FileNotFoundError:
+                    if os.path.lexists(self.directory):
+                        raise
+                if os.path.lexists(self.directory):
+                    raise RuntimeError("Session directory cleanup could not be verified.")
+        except (OSError, RuntimeError, asyncio.TimeoutError):
+            LOG.exception("Session or virtual display cleanup failed")
+            self.state = "error"
+            self.reason = "Cleanup failed. Restart the hosting service before using again."
+            return
         self.directory = None
         self.generation = None
         self.state = "stopped"
@@ -501,6 +543,9 @@ async def login(request):
         raise web.HTTPUnauthorized(text="Incorrect password.")
     async with B.lock:
         await B._stop_locked("Ready to start a fresh browser.")
+        if B.state == "error":
+            B.session = None
+            raise web.HTTPServiceUnavailable(text=B.reason)
         B.session = {"token": secrets.token_urlsafe(32),
                      "csrf": secrets.token_urlsafe(32),
                      "expiry": now() + SESSION_SECONDS}
@@ -833,7 +878,7 @@ async def download(request):
             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
         })
         await response.prepare(request)
-        while B.generation == generation and session(request):
+        while B.state == "running" and B.generation == generation and session(request):
             data = source.read(65536)
             if not data:
                 break

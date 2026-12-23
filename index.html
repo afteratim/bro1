@@ -241,6 +241,7 @@ async function connect(){
 }
 function stopPolling(){if(statusTimer!==null){clearInterval(statusTimer);statusTimer=null;}}
 function clearSensitivePanel(){
+  $('url').value='';
   $('clipboard-panel').hidden=true;$('clipboard-text').value='';clipMessage('');
   $('file-panel').hidden=true;$('file-list').replaceChildren();
 }
@@ -273,10 +274,9 @@ async function refreshStatus(){
 }
 async function change(action){
   if(busy)return;
-  if(action==='reset'&&!confirm('Reset Chromium? All browser data and downloaded files will be deleted.'))return;
+  if(action==='reset'&&!confirm('Reset Chromium? The old browser session, remote clipboard, and downloaded files will be deleted. Files already on your PC will remain.'))return;
   if(action==='stop'&&!confirm('Stop the browser and delete all session files?'))return;
-  busy=true;stopPolling();disconnect();clearSensitivePanel();
-  if(action!=='start')$('url').value='';
+  busy=true;generation=null;stopPolling();disconnect();clearSensitivePanel();
   state=action==='stop'?'stopping':'starting';
   controls();
   emptyMessage(action==='stop'?'Stopping browser…':'Starting a fresh browser…','Please wait.');
@@ -295,7 +295,7 @@ $('stop').onclick=()=>change('stop');
 $('reconnect').onclick=()=>{disconnect();attempts=0;connect();};
 $('logout').onclick=async()=>{
   if(state==='running'&&!confirm('Sign out and delete the active browser session?'))return;
-  busy=true;controls();
+  busy=true;generation=null;clearSensitivePanel();disconnect();controls();
   try{await api('/api/logout','POST');location.reload();}
   catch(error){busy=false;controls();setMessage(error.message);}
 };
@@ -335,6 +335,7 @@ function focusClipboard(){
 function validateClipboard(text){
   if(new TextEncoder().encode(text).length>65536)throw new Error('Text exceeds the 64 KB clipboard limit.');
 }
+function sameSession(current){return !!current&&current===generation&&state==='running'&&!busy;}
 async function readLocal(){
   if(!navigator.clipboard||!navigator.clipboard.readText)throw new Error('Clipboard permission unavailable.');
   const text=await navigator.clipboard.readText();validateClipboard(text);return text;
@@ -344,8 +345,9 @@ async function writeLocal(text){
   await navigator.clipboard.writeText(text);
 }
 $('read-local').onclick=async()=>{
-  try{$('clipboard-text').value=await readLocal();clipMessage('PC clipboard loaded.');}
-  catch(error){focusClipboard();clipMessage('Paste here using Ctrl+V, then select Paste in remote.');}
+  const current=generation;
+  try{const text=await readLocal();if(!sameSession(current))return;$('clipboard-text').value=text;clipMessage('PC clipboard loaded.');}
+  catch(error){if(!sameSession(current))return;focusClipboard();clipMessage('Paste here using Ctrl+V, then select Paste in remote.');}
 };
 async function sendClipboard(paste){
   try{
@@ -363,8 +365,9 @@ $('read-remote').onclick=async()=>{
   catch(error){clipMessage(error.message);}
 };
 $('copy-local').onclick=async()=>{
-  try{await writeLocal($('clipboard-text').value);clipMessage('Copied to your PC clipboard.');}
-  catch(error){focusClipboard();clipMessage('Clipboard permission blocked. Press Ctrl+C to copy the selected text.');}
+  const current=generation;
+  try{await writeLocal($('clipboard-text').value);if(sameSession(current))clipMessage('Copied to your PC clipboard.');}
+  catch(error){if(sameSession(current)){focusClipboard();clipMessage('Clipboard permission blocked. Press Ctrl+C to copy the selected text.');}}
 };
 // Only intercept copy/paste while focus is inside the actual remote viewer.
 // Normal local text entry (URL bar, clipboard textarea) keeps native shortcuts.
@@ -374,12 +377,15 @@ document.addEventListener('keydown',async e=>{
   if(key!=='c'&&key!=='v')return;
   e.preventDefault();e.stopImmediatePropagation();
   if(e.repeat||desktopBusy)return;
+  const current=generation;
   if(key==='v'){
     try{
       const text=await readLocal();
+      if(!sameSession(current))return;
       await desktop('clipboard-paste',{text});
       setMessage('Pasted text from your PC.');
     }catch(error){
+      if(!sameSession(current))return;
       openClipboard('Paste text here using Ctrl+V, then click Paste in remote. '+error.message);
       $('clipboard-text').focus();$('clipboard-text').select();
     }
@@ -388,8 +394,8 @@ document.addEventListener('keydown',async e=>{
       const data=await desktop('clipboard-copy');
       $('clipboard-text').value=data.text;
       try{await writeLocal(data.text);setMessage('Copied remote text to your PC.');}
-      catch{focusClipboard();clipMessage('Remote text received. Press Ctrl+C or select Copy to PC.');}
-    }catch(error){openClipboard(error.message);}
+      catch{if(sameSession(current)){focusClipboard();clipMessage('Remote text received. Press Ctrl+C or select Copy to PC.');}}
+    }catch(error){if(sameSession(current))openClipboard(error.message);}
   }
 },true);
 const formatSize=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB';
