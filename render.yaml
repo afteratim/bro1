@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: personal-cloud-browser
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: APP_PASSWORD
+        sync: false
+      - key: COOKIE_SECURE
+        value: "1"
+      - key: CHROMIUM_NO_SANDBOX
+        value: "1"

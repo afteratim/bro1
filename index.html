@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Personal Cloud Browser</title>
+  <style>
+    :root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#edf1f8;background:#10151f;--muted:#a4aec0;--line:#303a4b;--panel:#1b2432;--accent:#8fb3ff}
+    *{box-sizing:border-box}body{margin:0;min-height:100vh}button,input,textarea{font:inherit}
+    button{border:1px solid #465269;border-radius:8px;padding:10px 14px;background:#263246;color:#f6f8fc;cursor:pointer;font-weight:600}
+    button:hover:not(:disabled){background:#354561}button:disabled{opacity:.42;cursor:not-allowed}button:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid #8fb3ff;outline-offset:3px}
+    .primary{background:#a6c5ff;color:#11213c;border-color:#a6c5ff}.primary:hover:not(:disabled){background:#c0d6ff}
+    .danger{color:#ffb9bc}.muted{color:var(--muted)}[hidden]{display:none!important}
+    .login{min-height:100vh;display:grid;place-items:center;padding:22px}
+    .login-card{width:min(100%,410px);padding:32px;border:1px solid var(--line);border-radius:16px;background:var(--panel);box-shadow:0 16px 60px #0005}
+    .brand-icon{display:grid;place-items:center;background:#273951;color:#adc8ff;width:44px;height:44px;border-radius:12px;font-size:25px}
+    h1{font-size:23px;margin:15px 0 8px;letter-spacing:-.55px}p{line-height:1.55}
+    label{display:block;font-weight:600;font-size:13px;margin:24px 0 8px}
+    input{display:block;width:100%;border:1px solid #56637a;background:#121a27;color:#fff;border-radius:8px;padding:12px}
+    .login-card button{width:100%;margin-top:16px}.error{color:#ffb9bc;margin-bottom:0;overflow-wrap:anywhere}
+    .dashboard{max-width:1440px;margin:auto;padding:22px 28px 26px}
+    .header{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:20px}
+    .brand{display:flex;gap:12px;align-items:center}.brand h1{font-size:21px;margin:0}.brand p{margin:4px 0 0;font-size:13px}
+    .status-area{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.status{display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:999px;padding:7px 12px;font-size:13px}
+    .dot{width:9px;height:9px;border-radius:50%;background:#9aa6b9}.status[data-state=running] .dot{background:#66d6a1}.status[data-state=connecting] .dot,.status[data-state=offline] .dot,.status[data-state=starting] .dot,.status[data-state=stopping] .dot{background:#f6c86d}.status[data-state=error] .dot{background:#ef8e8e}
+    .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:12px;background:var(--panel);border:1px solid var(--line);border-radius:12px 12px 0 0}
+    .toolbar .push{flex:1}
+    .address{display:flex;align-items:center;gap:8px;padding:10px 12px;background:var(--panel);border:1px solid var(--line);border-top:0}
+    .address input{flex:1;min-width:0;padding:10px 12px}
+    .address button{flex-shrink:0}
+    .clipboard-box{padding:14px 16px;background:var(--panel);border:1px solid var(--line);border-top:0}
+    .clipboard-box textarea{display:block;width:100%;margin:11px 0;padding:11px;border-radius:8px;border:1px solid #56637a;background:#121a27;color:#fff;resize:vertical;min-height:100px}
+    .clipboard-actions{display:flex;gap:8px;flex-wrap:wrap}
+    .clipboard-box h2{margin:0;font-size:16px}
+    .screen{height:clamp(420px,72vh,840px);background:#080d14;position:relative;overflow:hidden;border:1px solid var(--line);border-top:0;border-radius:0 0 12px 12px}
+    #viewer{width:100%;height:100%;overflow:hidden}#viewer canvas{outline:none}.vnc-host{width:100%;height:100%;overflow:hidden}
+    .empty{position:absolute;inset:0;display:grid;place-items:center;padding:22px;text-align:center}
+    .empty-inner{max-width:390px}.empty-inner h2{font-size:21px;margin:15px 0 8px}.empty-inner p{font-size:14px}
+    .window-icon{width:80px;height:60px;border:2px solid #536685;border-radius:9px;margin:auto;display:flex;align-items:flex-start;gap:4px;padding:8px;background:#172234}
+    .window-icon span{width:6px;height:6px;border-radius:50%;background:#8fa5c8}.window-icon:after{content:"";position:absolute}
+    .info{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;color:var(--muted);font-size:13px;padding:12px 2px}
+    .file-panel{margin-top:16px;border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:16px}
+    .file-head,.file-row{display:flex;justify-content:space-between;gap:12px;align-items:center}.file-head h2{margin:0;font-size:16px}
+    .file-row{padding:11px 0;border-bottom:1px solid var(--line)}.file-row:last-child{border-bottom:0}.file-meta{min-width:0;overflow-wrap:anywhere}.file-meta small{display:block;color:var(--muted);margin-top:3px}.file-row a{color:var(--accent);text-decoration:none;border:1px solid #50658b;border-radius:8px;padding:8px 12px;flex-shrink:0}
+    .notice{font-size:13px;color:var(--muted);margin:10px 0 0}.small-actions{display:flex;gap:8px}
+    @media(max-width:650px){.dashboard{padding:14px}.toolbar button{font-size:12px;padding:9px}.screen{height:60vh;min-height:350px}.header{gap:12px}.brand h1{font-size:18px}.status-area{width:100%;justify-content:space-between}.toolbar .push{display:none}.login-card{padding:24px}}
+  </style>
+</head>
+<body>
+<section id="login" class="login" hidden>
+  <form id="login-form" class="login-card">
+    <div class="brand-icon" aria-hidden="true">◎</div>
+    <h1>Personal Cloud Browser</h1>
+    <p class="muted">Sign in to start a private, disposable browser session.</p>
+    <label for="password">Access password</label>
+    <input id="password" type="password" autocomplete="current-password" required autofocus>
+    <button class="primary" id="sign-in" type="submit">Sign in</button>
+    <p class="error" id="login-error" role="alert" hidden></p>
+  </form>
+</section>
+<main id="dashboard" class="dashboard" hidden>
+  <header class="header">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">◎</div>
+      <div><h1>Personal Cloud Browser</h1><p class="muted">Temporary Chromium workspace</p></div>
+    </div>
+    <div class="status-area">
+      <div id="state" class="status" data-state="stopped" role="status"><span class="dot"></span><span id="state-text">Stopped</span></div>
+      <button id="logout">Sign out</button>
+    </div>
+  </header>
+  <div class="toolbar">
+    <button id="start" class="primary">▶ Start browser</button>
+    <button id="reset" disabled>↻ Reset browser</button>
+    <button id="devtools" disabled>DevTools</button>
+    <button id="clipboard" disabled>Clipboard</button>
+    <button id="downloads" disabled>↓ Downloads</button>
+    <span class="push"></span>
+    <button id="reconnect" hidden>Reconnect screen</button>
+    <button id="stop" class="danger" disabled>■ Stop</button>
+  </div>
+  <form class="address" id="address-form">
+    <input id="url" type="text" placeholder="Enter website URL (e.g. example.com)" aria-label="Website URL" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="4096">
+    <button class="primary" id="go" type="submit" disabled>Go</button>
+  </form>
+  <section class="clipboard-box" id="clipboard-panel" hidden>
+    <div class="file-head"><h2>Text clipboard</h2><button id="close-clipboard">Close</button></div>
+    <p class="notice">Paste local text here, then send it to Chromium. To transfer remote text, copy it there and select Read remote.</p>
+    <textarea id="clipboard-text" placeholder="Paste or edit text here…" aria-label="Clipboard text" spellcheck="false" maxlength="65536"></textarea>
+    <div class="clipboard-actions">
+      <button id="read-local">Read PC</button>
+      <button id="paste-remote" class="primary">Paste in remote</button>
+      <button id="set-remote">Set remote clipboard</button>
+      <button id="read-remote">Read remote</button>
+      <button id="copy-local">Copy to PC</button>
+    </div>
+    <p class="notice" id="clipboard-message" role="status"></p>
+  </section>
+  <div class="screen">
+    <div id="viewer" aria-label="Remote browser screen"></div>
+    <div id="empty" class="empty">
+      <div class="empty-inner">
+        <div class="window-icon" aria-hidden="true"><span></span><span></span><span></span></div>
+        <h2 id="empty-title">A fresh browser awaits</h2>
+        <p id="empty-detail" class="muted">Select Start browser to launch a temporary Chromium session.</p>
+      </div>
+    </div>
+  </div>
+  <div class="info">
+    <span id="message" role="status">Cookies, history and downloads are deleted when the browser stops or resets.</span>
+    <span id="screen-detail">No browser idle timer</span>
+  </div>
+  <section class="file-panel" id="file-panel" hidden>
+    <div class="file-head"><h2>Session downloads</h2><div class="small-actions"><button id="refresh-files">Refresh</button><button id="close-files">Close</button></div></div>
+    <p class="notice">Save files to your device before resetting or stopping the browser.</p>
+    <div id="file-list"><p class="muted">No completed downloads yet.</p></div>
+  </section>
+</main>
+<script type="module" nonce="__NONCE__">
+const boot = __BOOT__;
+const $ = id => document.getElementById(id);
+let state = 'stopped', generation = null, rfb = null, connecting = false;
+let busy = false, connected = false, statusTimer = null, connectionVersion = 0;
+let connectTimer = null, retryTimer = null, attempts = 0, desktopBusy = false;
+const MAX_ATTEMPTS = 3, CONNECT_TIMEOUT = 25000;
+const setMessage = msg => { $('message').textContent=msg; };
+const clipMessage = msg => { $('clipboard-message').textContent=msg; };
+const emptyMessage = (title,detail) => {
+  $('empty-title').textContent=title; $('empty-detail').textContent=detail; $('empty').hidden=false;
+};
+async function api(path, method='GET', body, timeout=45000) {
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),timeout);
+  const options={method,credentials:'same-origin',cache:'no-store',headers:{},signal:controller.signal};
+  if(method==='POST'){
+    options.headers['Content-Type']='application/json';
+    options.headers['X-CSRF-Token']=boot.csrf;
+    options.body=JSON.stringify(body||{});
+  }
+  try {
+    const response=await fetch(path,options);
+    if(response.status===401&&boot.authenticated){location.reload();throw new Error('Login expired.');}
+    if(!response.ok)throw new Error((await response.text()).slice(0,240)||'Request failed.');
+    return await response.json();
+  }catch(error){
+    if(error.name==='AbortError')throw new Error('The server did not respond in time.');
+    throw error;
+  }finally{clearTimeout(timer);}
+}
+$('login').hidden=boot.authenticated;
+$('dashboard').hidden=!boot.authenticated;
+$('login-form').addEventListener('submit',async e=>{
+  e.preventDefault();$('sign-in').disabled=true;$('login-error').hidden=true;
+  try {await api('/api/login','POST',{password:$('password').value});location.reload();}
+  catch(error){$('login-error').textContent=error.message;$('login-error').hidden=false;}
+  finally{$('sign-in').disabled=false;}
+});
+function controls(){
+  const shownState=state==='running' ? (connected?'running':connecting?'connecting':'offline') : state;
+  $('state').dataset.state=shownState;
+  $('state-text').textContent=({
+    running:'Connected',connecting:'Connecting',offline:'Screen offline',
+    stopped:'Stopped',starting:'Starting',stopping:'Stopping',error:'Error'
+  })[shownState]||shownState;
+  $('start').disabled=busy||['running','error','starting','stopping'].includes(state);
+  const unavailable=busy||state!=='running';
+  $('reset').disabled=unavailable;
+  $('stop').disabled=unavailable;
+  $('downloads').disabled=unavailable;
+  $('devtools').disabled=unavailable||desktopBusy;
+  $('clipboard').disabled=unavailable;
+  $('go').disabled=unavailable||desktopBusy;
+  $('reconnect').hidden=busy||state!=='running'||connected;
+  $('reconnect').textContent=connecting?'Retry connection':'Reconnect screen';
+  $('logout').disabled=busy;
+  for(const id of ['paste-remote','set-remote','read-remote'])$(id).disabled=unavailable||desktopBusy;
+  $('screen-detail').textContent=state==='running'
+    ? (connected?'960 × 640 · No idle timer':'Browser running · Screen not connected')
+    : 'No browser idle timer';
+}
+function clearConnectionTimers(){
+  clearTimeout(connectTimer);clearTimeout(retryTimer);connectTimer=null;retryTimer=null;
+}
+function disconnect(){
+  connectionVersion++;clearConnectionTimers();connecting=false;connected=false;
+  const old=rfb;rfb=null;
+  if(old){try{old.disconnect();}catch{}}
+  $('viewer').replaceChildren();
+}
+function connectionFailure(version,detail,retryable=true){
+  if(version!==connectionVersion)return;
+  disconnect();controls();
+  if(state!=='running')return;
+  if(retryable&&attempts<MAX_ATTEMPTS){
+    emptyMessage('Reconnecting…',detail+' Retrying automatically.');
+    retryTimer=setTimeout(()=>{retryTimer=null;connect();},Math.min(3000,attempts*1000));
+  }else{
+    emptyMessage('Screen could not connect',detail+' Click Reconnect screen to retry. The URL bar can still send a website to the browser.');
+  }
+  setMessage(detail);
+}
+async function connect(){
+  if(state!=='running'||connecting||connected||!generation||busy)return;
+  connecting=true;attempts++;controls();
+  const version=++connectionVersion, current=generation;
+  emptyMessage('Connecting to Chromium…','Establishing the remote screen (attempt '+attempts+' of '+MAX_ATTEMPTS+').');
+  connectTimer=setTimeout(()=>connectionFailure(version,'Connection timed out.'),CONNECT_TIMEOUT);
+  try{
+    const {default:RFB}=await import('/novnc/core/rfb.js');
+    if(version!==connectionVersion||current!==generation)return;
+    const scheme=location.protocol==='https:'?'wss:':'ws:';
+    const host=document.createElement('div');host.className='vnc-host';
+    $('viewer').replaceChildren(host);
+    const instance=new RFB(host,scheme+'//'+location.host+'/vnc?generation='+encodeURIComponent(current),
+      {shared:true,wsProtocols:['binary']});
+    rfb=instance;
+    instance.scaleViewport=true;
+    instance.resizeSession=false;
+    instance.clipViewport=false;
+    instance.qualityLevel=4;
+    instance.compressionLevel=3;
+    instance.addEventListener('connect',()=>{
+      if(version!==connectionVersion)return;
+      clearConnectionTimers();connecting=false;connected=true;attempts=0;
+      $('empty').hidden=true;controls();setMessage('Connected. Use the local URL bar or interact with Chromium.');
+      if(document.activeElement===document.body||$('viewer').contains(document.activeElement)){
+        try{instance.focus();}catch{}
+      }
+    });
+    instance.addEventListener('disconnect',()=>{
+      connectionFailure(version,'Remote screen disconnected.');
+      if(!busy&&state==='running')refreshStatus();
+    });
+    instance.addEventListener('securityfailure',()=>{
+      connectionFailure(version,'Remote screen authentication failed.',false);
+    });
+  }catch(error){connectionFailure(version,'Could not load the remote viewer: '+error.message);}
+}
+function stopPolling(){if(statusTimer!==null){clearInterval(statusTimer);statusTimer=null;}}
+function clearSensitivePanel(){
+  $('clipboard-panel').hidden=true;$('clipboard-text').value='';clipMessage('');
+  $('file-panel').hidden=true;$('file-list').replaceChildren();
+}
+function updateStatus(data){
+  const oldState=state,oldGeneration=generation;
+  state=data.state;generation=data.generation;
+  if(oldState!==state||oldGeneration!==generation)setMessage(data.reason||'');
+  if(state==='running'){
+    if(oldGeneration!==generation||oldState!=='running'){
+      disconnect();attempts=0;clearSensitivePanel();connect();
+    }
+    if(statusTimer===null)statusTimer=setInterval(refreshStatus,15000);
+  }else{
+    if(state==='starting'||state==='stopping'){
+      if(statusTimer===null)statusTimer=setInterval(refreshStatus,3000);
+    }else stopPolling();
+    disconnect();clearSensitivePanel();
+    emptyMessage(state==='error'?'Browser unavailable':state==='starting'?'Starting browser…':state==='stopping'?'Stopping browser…':'A fresh browser awaits',
+      data.reason||'Select Start browser to launch a temporary session.');
+  }
+  controls();
+}
+async function refreshStatus(){
+  if(busy)return;
+  const version=connectionVersion;
+  try{
+    const data=await api('/api/status','GET',undefined,12000);
+    if(!busy&&version===connectionVersion)updateStatus(data);
+  }catch(error){if(!busy&&version===connectionVersion)setMessage('Status unavailable: '+error.message);}
+}
+async function change(action){
+  if(busy)return;
+  if(action==='reset'&&!confirm('Reset Chromium? All browser data and downloaded files will be deleted.'))return;
+  if(action==='stop'&&!confirm('Stop the browser and delete all session files?'))return;
+  busy=true;stopPolling();disconnect();clearSensitivePanel();
+  if(action!=='start')$('url').value='';
+  state=action==='stop'?'stopping':'starting';
+  controls();
+  emptyMessage(action==='stop'?'Stopping browser…':'Starting a fresh browser…','Please wait.');
+  try{
+    const data=await api('/api/browser/'+action,'POST',{},60000);
+    busy=false;generation=null;updateStatus(data);
+  }catch(error){
+    busy=false;setMessage(error.message);
+    try {generation=null;updateStatus(await api('/api/status','GET',undefined,12000));}
+    catch{state='error';emptyMessage('Server unavailable',error.message);}
+  }finally{busy=false;controls();}
+}
+$('start').onclick=()=>change('start');
+$('reset').onclick=()=>change('reset');
+$('stop').onclick=()=>change('stop');
+$('reconnect').onclick=()=>{disconnect();attempts=0;connect();};
+$('logout').onclick=async()=>{
+  if(state==='running'&&!confirm('Sign out and delete the active browser session?'))return;
+  busy=true;controls();
+  try{await api('/api/logout','POST');location.reload();}
+  catch(error){busy=false;controls();setMessage(error.message);}
+};
+async function desktop(command,data={}){
+  if(state!=='running'||busy||desktopBusy)throw new Error('Remote browser is busy or unavailable.');
+  const current=generation;
+  desktopBusy=true;controls();
+  try{
+    const result=await api('/api/desktop/'+command,'POST',{...data,generation:current},30000);
+    if(current!==generation)throw new Error('The browser has been reset.');
+    return result;
+  }finally{desktopBusy=false;controls();}
+}
+$('address-form').addEventListener('submit',async e=>{
+  e.preventDefault();
+  if(!generation||!$('url').value.trim())return;
+  setMessage('Sending website address to Chromium…');
+  try{
+    const result=await desktop('navigate',{url:$('url').value});
+    $('url').value=result.url;
+    setMessage('Website address sent. Chromium is loading it.');
+    if(rfb&&connected)rfb.focus();
+  }catch(error){setMessage(error.message);}
+});
+$('devtools').onclick=async()=>{
+  try{await desktop('devtools');if(rfb&&connected)rfb.focus();}
+  catch(error){setMessage(error.message);}
+};
+function openClipboard(message=''){
+  $('clipboard-panel').hidden=false;clipMessage(message);
+}
+$('clipboard').onclick=()=>openClipboard();
+$('close-clipboard').onclick=()=>{$('clipboard-panel').hidden=true;};
+function focusClipboard(){
+  openClipboard();$('clipboard-text').focus();$('clipboard-text').select();
+}
+function validateClipboard(text){
+  if(new TextEncoder().encode(text).length>65536)throw new Error('Text exceeds the 64 KB clipboard limit.');
+}
+async function readLocal(){
+  if(!navigator.clipboard||!navigator.clipboard.readText)throw new Error('Clipboard permission unavailable.');
+  const text=await navigator.clipboard.readText();validateClipboard(text);return text;
+}
+async function writeLocal(text){
+  if(!navigator.clipboard||!navigator.clipboard.writeText)throw new Error('Clipboard permission unavailable.');
+  await navigator.clipboard.writeText(text);
+}
+$('read-local').onclick=async()=>{
+  try{$('clipboard-text').value=await readLocal();clipMessage('PC clipboard loaded.');}
+  catch(error){focusClipboard();clipMessage('Paste here using Ctrl+V, then select Paste in remote.');}
+};
+async function sendClipboard(paste){
+  try{
+    const text=$('clipboard-text').value;validateClipboard(text);
+    await desktop(paste?'clipboard-paste':'clipboard-set',{text});
+    clipMessage(paste?'Text sent and pasted into the focused remote field.':'Remote clipboard set. Use Paste in Chromium.');
+    setMessage(paste?'Text sent to remote Chromium.':'Remote clipboard set.');
+    if(paste&&rfb&&connected)rfb.focus();
+  }catch(error){clipMessage(error.message);}
+}
+$('paste-remote').onclick=()=>sendClipboard(true);
+$('set-remote').onclick=()=>sendClipboard(false);
+$('read-remote').onclick=async()=>{
+  try{const data=await desktop('clipboard-read');$('clipboard-text').value=data.text;clipMessage('Remote text loaded. Select Copy to PC.');}
+  catch(error){clipMessage(error.message);}
+};
+$('copy-local').onclick=async()=>{
+  try{await writeLocal($('clipboard-text').value);clipMessage('Copied to your PC clipboard.');}
+  catch(error){focusClipboard();clipMessage('Clipboard permission blocked. Press Ctrl+C to copy the selected text.');}
+};
+// Only intercept copy/paste while focus is inside the actual remote viewer.
+// Normal local text entry (URL bar, clipboard textarea) keeps native shortcuts.
+document.addEventListener('keydown',async e=>{
+  if(!connected||busy||!$('viewer').contains(e.target)||e.altKey||e.shiftKey||!(e.ctrlKey||e.metaKey))return;
+  const key=e.key.toLowerCase();
+  if(key!=='c'&&key!=='v')return;
+  e.preventDefault();e.stopImmediatePropagation();
+  if(e.repeat||desktopBusy)return;
+  if(key==='v'){
+    try{
+      const text=await readLocal();
+      await desktop('clipboard-paste',{text});
+      setMessage('Pasted text from your PC.');
+    }catch(error){
+      openClipboard('Paste text here using Ctrl+V, then click Paste in remote. '+error.message);
+      $('clipboard-text').focus();$('clipboard-text').select();
+    }
+  }else{
+    try{
+      const data=await desktop('clipboard-copy');
+      $('clipboard-text').value=data.text;
+      try{await writeLocal(data.text);setMessage('Copied remote text to your PC.');}
+      catch{focusClipboard();clipMessage('Remote text received. Press Ctrl+C or select Copy to PC.');}
+    }catch(error){openClipboard(error.message);}
+  }
+},true);
+const formatSize=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KB':(n/1048576).toFixed(1)+' MB';
+async function showFiles(){
+  if(state!=='running')return;
+  const current=generation;
+  $('file-panel').hidden=false;
+  try{
+    const data=await api('/api/downloads','GET',undefined,12000);
+    if(current!==generation)return;
+    $('file-list').replaceChildren();
+    if(!data.files.length){
+      const p=document.createElement('p');p.className='muted';p.textContent='No completed downloads yet.';$('file-list').append(p);return;
+    }
+    for(const file of data.files){
+      const row=document.createElement('div');row.className='file-row';
+      const meta=document.createElement('div');meta.className='file-meta';
+      const name=document.createElement('strong');name.textContent=file.name;
+      const size=document.createElement('small');size.textContent=formatSize(file.size);
+      const link=document.createElement('a');link.textContent='Save file';link.download=file.name;
+      link.href='/api/file/'+encodeURIComponent(file.name)+'?generation='+encodeURIComponent(current);
+      meta.append(name,size);row.append(meta,link);$('file-list').append(row);
+    }
+  }catch(error){if(current===generation)$('file-list').textContent=error.message;}
+}
+$('downloads').onclick=showFiles;$('refresh-files').onclick=showFiles;
+$('close-files').onclick=()=>{$('file-panel').hidden=true;};
+if(boot.authenticated){controls();refreshStatus();}
+</script>
+</body>
+</html>
