@@ -213,7 +213,7 @@ async function connect(){
     const host=document.createElement('div');host.className='vnc-host';
     $('viewer').replaceChildren(host);
     const instance=new RFB(host,scheme+'//'+location.host+'/vnc?generation='+encodeURIComponent(current),
-      {shared:true,wsProtocols:['binary']});
+      {shared:true});
     rfb=instance;
     instance.scaleViewport=true;
     instance.resizeSession=false;
@@ -228,11 +228,13 @@ async function connect(){
         try{instance.focus();}catch{}
       }
     });
-    instance.addEventListener('disconnect',()=>{
-      connectionFailure(version,'Remote screen disconnected.');
+    instance.addEventListener('disconnect',event=>{
+      if(version===connectionVersion)console.warn('Remote screen disconnected; clean:',event.detail?.clean);
+      connectionFailure(version,'Remote screen disconnected. Check hosting logs for the RFB handshake or close reason.');
       if(!busy&&state==='running')refreshStatus();
     });
-    instance.addEventListener('securityfailure',()=>{
+    instance.addEventListener('securityfailure',event=>{
+      if(version===connectionVersion)console.warn('VNC security negotiation failed:',event.detail?.status);
       connectionFailure(version,'Remote screen authentication failed.',false);
     });
   }catch(error){connectionFailure(version,'Could not load the remote viewer: '+error.message);}

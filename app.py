@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -29,6 +30,7 @@ SCREEN_HEIGHT = 640
 MAX_CLIPBOARD_BYTES = 64 * 1024
 SESSION_SECONDS = 12 * 3600
 VNC_PORT = 5901
+RFB_BANNER = re.compile(rb"RFB [0-9]{3}\.[0-9]{3}\n")
 DISPLAY = ":99"
 COOKIE = "cloud_browser_session"
 SECURE_COOKIE = os.getenv("COOKIE_SECURE", "1") != "0"
@@ -73,7 +75,9 @@ class Browser:
             args, env=env, cwd=str(self.directory), user=UID, group=GID,
             extra_groups=[], start_new_session=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            # x11vnc reports connection/handshake failures on stderr. Keep its
+            # diagnostics visible in hosting logs, not URL or clipboard text.
+            stderr=None if args[0] == "x11vnc" else subprocess.DEVNULL,
         )
         self.processes.append(process)
         return process
@@ -182,8 +186,15 @@ class Browser:
     @staticmethod
     def vnc_ready():
         try:
-            with socket.create_connection(("127.0.0.1", VNC_PORT), timeout=0.2):
-                return True
+            with socket.create_connection(("127.0.0.1", VNC_PORT), timeout=0.4) as conn:
+                conn.settimeout(0.5)
+                banner = bytearray()
+                while len(banner) < 12:
+                    part = conn.recv(12 - len(banner))
+                    if not part:
+                        return False
+                    banner.extend(part)
+                return RFB_BANNER.fullmatch(banner) is not None
         except OSError:
             return False
 
@@ -239,19 +250,14 @@ class Browser:
                 "TMPDIR": str(directory / "tmp"),
             }
             self.env = env
-            # TigerVNC combines the virtual X display and RFB server, avoiding
-            # a separate screen-capture/polling process. VNC is loopback only.
+            # Restore the V1 Xvfb/x11vnc display engine. Chromium, URL controls
+            # and clipboard still run as the dedicated disposable browser user.
             desktop = self.spawn([
-                "Xtigervnc", DISPLAY, "-geometry", f"{SCREEN_WIDTH}x{SCREEN_HEIGHT}",
-                "-depth", "24", "-nolisten", "tcp", "-ac", "-localhost",
-                "-rfbport", str(VNC_PORT), "-SecurityTypes", "None",
-                "-AlwaysShared", "-FrameRate", "15", "-CompareFB", "2",
-                "-IdleTimeout", "0", "-MaxDisconnectionTime", "0",
-                "-MaxConnectionTime", "0", "-MaxIdleTime", "0",
-                "-desktop", "Personal Cloud Browser"
+                "Xvfb", DISPLAY, "-screen", "0", f"{SCREEN_WIDTH}x{SCREEN_HEIGHT}x24",
+                "-nolisten", "tcp", "-ac"
             ], env)
-            await self.wait_for(lambda: Path("/tmp/.X11-unix/X99").exists() and self.vnc_ready(),
-                                desktop, "Virtual desktop and VNC")
+            await self.wait_for(lambda: Path("/tmp/.X11-unix/X99").exists(),
+                                desktop, "Virtual X display")
             wm = self.spawn(["openbox", "--sm-disable"], env)
             await asyncio.sleep(0.3)
             if wm.poll() is not None:
@@ -274,6 +280,16 @@ class Browser:
             await asyncio.sleep(1.0)
             if chrome.poll() is not None:
                 raise RuntimeError("Chromium exited. Check memory and sandbox settings.")
+            # Keep the VNC server on loopback only. The public endpoint is the
+            # authenticated application WebSocket, never the raw VNC port.
+            screen = self.spawn([
+                "x11vnc", "-norc", "-display", DISPLAY, "-localhost",
+                "-listen", "127.0.0.1", "-rfbport", str(VNC_PORT),
+                "-nopw", "-forever", "-shared", "-noxdamage",
+                "-wait", "30", "-defer", "30"
+            ], env)
+            await self.wait_for(self.vnc_ready, screen, "VNC protocol handshake")
+            LOG.info("x11vnc ready: received a valid RFB version banner on loopback.")
             self.state = "running"
             self.reason = "Fresh browser is running. Open a website or connect to the screen."
             LOG.info("Browser started")
@@ -545,58 +561,149 @@ async def desktop_action(request):
 async def vnc(request):
     require_session(request)
     same_origin(request)
-    if B.state != "running" or request.query.get("generation") != B.generation:
+    requested_generation = request.query.get("generation")
+    if B.state != "running" or requested_generation != B.generation:
         raise web.HTTPConflict(text="Browser is not running.")
-    try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", VNC_PORT)
-    except OSError:
-        raise web.HTTPServiceUnavailable(text="Screen streaming unavailable.")
-    sock = writer.get_extra_info("socket")
-    if sock is not None:
-        with contextlib.suppress(OSError):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    # VNC already compresses framebuffer updates; double compression wastes CPU.
+
+    # noVNC sends ordinary binary WebSocket messages. Its original default
+    # offers no subprotocol; clients offering "binary" may also connect.
     ws = web.WebSocketResponse(protocols=("binary",), max_msg_size=4 * 1024 * 1024,
-                               timeout=1, compress=False)
-    async def from_vnc():
+                               timeout=2, compress=False)
+    if not ws.can_prepare(request).ok:
+        raise web.HTTPBadRequest(text="Expected WebSocket upgrade.")
+
+    writer = None
+    relay = None
+    sent = received = 0
+    upgraded = False
+    reason = "viewer closed"
+    started = now()
+
+    async def send_to_viewer():
+        nonlocal sent, reason
+        try:
+            while not ws.closed:
+                data = await reader.read(65536)
+                if not data:
+                    reason = "local VNC server closed TCP stream"
+                    LOG.warning("VNC upstream ended (to viewer=%s, from viewer=%s bytes)", sent, received)
+                    break
+                await ws.send_bytes(data)
+                sent += len(data)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            reason = "VNC-to-WebSocket relay failed"
+            LOG.warning("VNC-to-WebSocket relay failed: %s: %s",
+                        type(exc).__name__, exc)
+        # Don't close from a cancelled relay: resetting or closing a viewer is
+        # handled by the request task. On upstream EOF, aiohttp permits a close
+        # from the relay task and wakes the WebSocket reader.
+        if not ws.closed:
+            with contextlib.suppress(Exception):
+                await ws.close(code=1001, message=b"Local screen stream ended")
+
+    try:
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", VNC_PORT), timeout=5)
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            # RFB starts with a 12-byte server version. Verify it BEFORE
+            # upgrading the browser to WebSocket so "connected" never means
+            # just that a TCP port accepted a connection.
+            banner = await asyncio.wait_for(reader.readexactly(12), timeout=8)
+            if RFB_BANNER.fullmatch(banner) is None:
+                LOG.warning("Local VNC server returned invalid protocol banner")
+                raise web.HTTPServiceUnavailable(text="Invalid local VNC protocol.")
+        except asyncio.IncompleteReadError as exc:
+            LOG.warning("Local VNC server closed before version banner (%s of 12 bytes)",
+                        len(exc.partial))
+            raise web.HTTPServiceUnavailable(text="Local VNC server closed during handshake.")
+        except asyncio.TimeoutError:
+            LOG.warning("Local VNC connection or version banner timed out")
+            raise web.HTTPServiceUnavailable(text="Local VNC connection timed out.")
+        except OSError as exc:
+            LOG.warning("Local VNC TCP connection failed: %s", type(exc).__name__)
+            raise web.HTTPServiceUnavailable(text="Screen streaming unavailable.")
+
+        if (not session(request) or B.state != "running" or
+                requested_generation != B.generation):
+            raise web.HTTPConflict(text="Browser session changed.")
+
+        await ws.prepare(request)
+        upgraded = True
+        if (not session(request) or B.state != "running" or
+                requested_generation != B.generation):
+            reason = "session changed during upgrade"
+            return ws
+        B.sockets.add(ws)
+        LOG.info("Screen viewer connected; upstream protocol %s", banner.decode("ascii").strip())
+        await ws.send_bytes(banner)
+        sent = len(banner)
+        relay = asyncio.create_task(send_to_viewer())
+
+        # IMPORTANT: receive in the request handler task, not a detached task.
+        # An explicit receive loop preserves the client's close/error details.
         while not ws.closed:
-            data = await reader.read(65536)
-            if not data:
-                break
-            await ws.send_bytes(data)
-    async def from_client():
-        async for message in ws:
+            message = await ws.receive()
             if message.type == WSMsgType.BINARY:
                 writer.write(message.data)
                 await writer.drain()
-            elif message.type in (WSMsgType.ERROR, WSMsgType.CLOSE, WSMsgType.TEXT):
+                received += len(message.data)
+            elif message.type == WSMsgType.TEXT:
+                reason = "unexpected text WebSocket frame"
+                LOG.warning("Viewer sent a text frame; expected binary RFB")
+                await ws.close(code=1003, message=b"Binary VNC frames required")
                 break
-    tasks = []
-    try:
-        await ws.prepare(request)
-        # A concurrent reset may have happened during connection.
-        if (not session(request) or B.state != "running" or
-                request.query.get("generation") != B.generation):
-            await ws.close()
-            return ws
-        B.sockets.add(ws)
-        LOG.info("Screen viewer connected over WebSocket")
-        tasks = [asyncio.create_task(from_vnc()), asyncio.create_task(from_client())]
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            elif message.type == WSMsgType.ERROR:
+                reason = "WebSocket read error"
+                LOG.warning("WebSocket read error: %s", type(ws.exception()).__name__)
+                break
+            elif message.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
+                break
+    except web.HTTPException:
+        raise
+    except asyncio.CancelledError:
+        reason = "request cancelled"
+        raise
+    except Exception as exc:
+        reason = "WebSocket/TCP relay error"
+        LOG.warning("Screen relay error: %s: %s", type(exc).__name__, exc)
+        if not ws.prepared:
+            raise web.HTTPServiceUnavailable(text="Screen relay failed.")
     finally:
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        # Release tracking and close TCP even if the hosting server cancels
+        # this handler while an awaited cleanup operation is in progress.
         B.sockets.discard(ws)
-        LOG.info("Screen viewer disconnected")
-        writer.close()
-        with contextlib.suppress(Exception):
-            await writer.wait_closed()
-        with contextlib.suppress(Exception):
-            await ws.close()
+        if writer is not None:
+            writer.close()
+        try:
+            if relay is not None:
+                if not relay.done():
+                    if reason == "local VNC server closed TCP stream":
+                        # Give the upstream-initiated close handshake time to finish.
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(asyncio.shield(relay), timeout=2.5)
+                    if not relay.done():
+                        relay.cancel()
+                await asyncio.gather(relay, return_exceptions=True)
+            if writer is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2)
+            if upgraded and not ws.closed:
+                with contextlib.suppress(Exception):
+                    await ws.close()
+        finally:
+            if relay is not None and not relay.done():
+                relay.cancel()
+            if upgraded:
+                LOG.info("Screen viewer disconnected: %s; code=%s; "
+                         "to viewer=%s bytes; from viewer=%s bytes; duration=%.2fs",
+                         reason, ws.close_code, sent, received, now() - started)
     return ws
-
 
 def safe_filename(name):
     return bool(name and name not in (".", "..") and len(name) <= 255

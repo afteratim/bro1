@@ -7,9 +7,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CHROMIUM_NO_SANDBOX=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates chromium chromium-sandbox tigervnc-standalone-server openbox novnc xdotool xclip \
+    ca-certificates chromium chromium-sandbox xvfb x11vnc openbox novnc xdotool xclip \
     python3 python3-aiohttp tini fonts-liberation fonts-noto-core xfonts-base \
-    && test -f /usr/share/novnc/core/rfb.js && command -v Xtigervnc \
+    && test -f /usr/share/novnc/core/rfb.js && command -v Xvfb && command -v x11vnc \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 browser \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin browser \
