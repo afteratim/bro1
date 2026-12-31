@@ -130,10 +130,10 @@ const clipMessage = msg => { $('clipboard-message').textContent=msg; };
 const emptyMessage = (title,detail) => {
   $('empty-title').textContent=title; $('empty-detail').textContent=detail; $('empty').hidden=false;
 };
-async function api(path, method='GET', body, timeout=45000) {
+async function api(path, method='GET', body, timeout=45000, keepalive=false) {
   const controller=new AbortController();
   const timer=setTimeout(()=>controller.abort(),timeout);
-  const options={method,credentials:'same-origin',cache:'no-store',headers:{},signal:controller.signal};
+  const options={method,credentials:'same-origin',cache:'no-store',headers:{},signal:controller.signal,keepalive};
   if(method==='POST'){
     options.headers['Content-Type']='application/json';
     options.headers['X-CSRF-Token']=boot.csrf;
@@ -199,13 +199,67 @@ function releaseModifiers(){
     try{rfb.sendKey(keysym,code,false);}catch{}
   }
 }
-window.addEventListener('blur',releaseModifiers);
-window.addEventListener('focus',releaseModifiers);
-document.addEventListener('visibilitychange',releaseModifiers);
-window.addEventListener('pagehide',releaseModifiers);
+// Also release modifiers directly in the Render container's X11 display.
+// Keep input paused while the focus reset runs so a new Ctrl press cannot
+// race an older release request. Blur/visibility often fire together:
+// deduplicate them and serialize the requests.
+let keyboardFocused=null, keyboardEpoch=0, keyboardQueue=Promise.resolve();
+let correctFirstInput=false;
+function syncKeyboard(focused){
+  if(!connected||!rfb||!generation||keyboardFocused===focused)return;
+  keyboardFocused=focused;
+  correctFirstInput=false;
+  const instance=rfb, current=generation, revision=++keyboardEpoch;
+  const isCurrent=()=>connected&&rfb===instance&&generation===current&&keyboardEpoch===revision;
+  if(!instance.viewOnly)releaseModifiers();
+  instance.viewOnly=true;
+  keyboardQueue=keyboardQueue.catch(()=>{}).then(async()=>{
+    if(!isCurrent())return;
+    try{
+      await api('/api/desktop/release-modifiers','POST',{generation:current},12000,true);
+    }catch(error){
+      if(isCurrent()){
+        console.warn('Remote keyboard reset failed:',error.message);
+        if(focused)setMessage('Remote keyboard reset failed. '+error.message);
+      }
+    }finally{
+      if(isCurrent()&&focused){
+        instance.viewOnly=false;
+        releaseModifiers();
+        correctFirstInput=true;
+      }
+    }
+  });
+}
+window.addEventListener('blur',()=>syncKeyboard(false));
+window.addEventListener('focus',()=>syncKeyboard(!document.hidden));
+document.addEventListener('visibilitychange',()=>{
+  syncKeyboard(!document.hidden&&document.hasFocus());
+});
+window.addEventListener('pagehide',()=>syncKeyboard(false));
+window.addEventListener('pageshow',()=>{
+  if(!document.hidden&&document.hasFocus())syncKeyboard(true);
+});
+// As a last safeguard, release any modifiers that are NOT held locally
+// immediately before the first remote key or pointer input after returning.
+// Do not release a modifier the user is actually holding.
+function syncFirstInput(event){
+  if(!correctFirstInput||!connected||!rfb||rfb.viewOnly||!$('viewer').contains(event.target))return;
+  correctFirstInput=false;
+  const held={Control:event.ctrlKey,Shift:event.shiftKey,Alt:event.altKey,Meta:event.metaKey};
+  for(const [keysym,code] of modifierKeys){
+    const modifier=code.replace(/Left$|Right$/,'');
+    if(!held[modifier]&&event.key!==modifier){
+      try{rfb.sendKey(keysym,code,false);}catch{}
+    }
+  }
+}
+document.addEventListener('keydown',syncFirstInput,true);
+document.addEventListener('pointerdown',syncFirstInput,true);
 
 function disconnect(){
   releaseModifiers();
+  keyboardEpoch++;keyboardFocused=null;correctFirstInput=false;
   connectionVersion++;clearConnectionTimers();connecting=false;connected=false;
   const old=rfb;rfb=null;
   if(old){try{old.disconnect();}catch{}}
@@ -247,6 +301,12 @@ async function connect(){
       if(version!==connectionVersion)return;
       clearConnectionTimers();connecting=false;connected=true;attempts=0;
       releaseModifiers();
+      // The server already cleared X11 modifiers before the connection.
+      // If the viewer connected in a background tab, keep input paused
+      // until a focus-triggered server reset completes.
+      keyboardFocused=!document.hidden&&document.hasFocus();
+      instance.viewOnly=!keyboardFocused;
+      correctFirstInput=keyboardFocused;
       $('empty').hidden=true;controls();setMessage('Connected. Use the local URL bar or interact with Chromium.');
       if(document.activeElement===document.body||$('viewer').contains(document.activeElement)){
         try{instance.focus();}catch{}

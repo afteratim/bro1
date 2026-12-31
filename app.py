@@ -655,6 +655,13 @@ async def desktop_action(request):
         if B.state != "running" or data.get("generation") != B.generation:
             raise web.HTTPConflict(text="The browser session has changed. Refresh the screen.")
         try:
+            if name == "release-modifiers":
+                # Run in the real remote X11 display on every tab focus change,
+                # not only when the VNC connection reconnects. The desktop lock
+                # also lets pending clipboard/URL actions finish first.
+                await B.release_modifiers()
+                LOG.info("Remote keyboard modifiers released on viewer focus change.")
+                return web.json_response({"ok": True})
             if name in ("navigate", "navigate-incognito"):
                 url = normalize_url(data.get("url"))
                 if name == "navigate-incognito":
