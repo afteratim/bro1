@@ -83,6 +83,7 @@
   <form class="address" id="address-form">
     <input id="url" type="text" placeholder="Enter website URL (e.g. example.com)" aria-label="Website URL" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="4096">
     <button class="primary" id="go" type="submit" disabled>Go</button>
+    <button id="incognito" type="button" disabled>Open Incognito</button>
   </form>
   <section class="clipboard-box" id="clipboard-panel" hidden>
     <div class="file-head"><h2>Text clipboard</h2><button id="close-clipboard">Close</button></div>
@@ -171,6 +172,7 @@ function controls(){
   $('devtools').disabled=unavailable||desktopBusy;
   $('clipboard').disabled=unavailable;
   $('go').disabled=unavailable||desktopBusy;
+  $('incognito').disabled=unavailable||desktopBusy;
   $('reconnect').hidden=busy||state!=='running'||connected;
   $('reconnect').textContent=connecting?'Retry connection':'Reconnect screen';
   $('logout').disabled=busy;
@@ -182,7 +184,28 @@ function controls(){
 function clearConnectionTimers(){
   clearTimeout(connectTimer);clearTimeout(retryTimer);connectTimer=null;retryTimer=null;
 }
+// Explicit key-up events travel in order over the same VNC connection.
+// This covers shortcuts such as Ctrl+Tab where the browser switches tabs
+// before the original modifier key-up reaches the remote screen.
+const modifierKeys=[
+  [0xffe3,'ControlLeft'],[0xffe4,'ControlRight'],
+  [0xffe1,'ShiftLeft'],[0xffe2,'ShiftRight'],
+  [0xffe9,'AltLeft'],[0xffea,'AltRight'],
+  [0xffeb,'MetaLeft'],[0xffec,'MetaRight']
+];
+function releaseModifiers(){
+  if(!connected||!rfb)return;
+  for(const [keysym,code] of modifierKeys){
+    try{rfb.sendKey(keysym,code,false);}catch{}
+  }
+}
+window.addEventListener('blur',releaseModifiers);
+window.addEventListener('focus',releaseModifiers);
+document.addEventListener('visibilitychange',releaseModifiers);
+window.addEventListener('pagehide',releaseModifiers);
+
 function disconnect(){
+  releaseModifiers();
   connectionVersion++;clearConnectionTimers();connecting=false;connected=false;
   const old=rfb;rfb=null;
   if(old){try{old.disconnect();}catch{}}
@@ -223,6 +246,7 @@ async function connect(){
     instance.addEventListener('connect',()=>{
       if(version!==connectionVersion)return;
       clearConnectionTimers();connecting=false;connected=true;attempts=0;
+      releaseModifiers();
       $('empty').hidden=true;controls();setMessage('Connected. Use the local URL bar or interact with Chromium.');
       if(document.activeElement===document.body||$('viewer').contains(document.activeElement)){
         try{instance.focus();}catch{}
@@ -309,17 +333,21 @@ async function desktop(command,data={}){
     return result;
   }finally{desktopBusy=false;controls();}
 }
-$('address-form').addEventListener('submit',async e=>{
-  e.preventDefault();
+async function navigate(incognito=false){
   if(!generation||!$('url').value.trim())return;
-  setMessage('Sending website address to Chromium…');
+  setMessage(incognito?'Opening website in Chromium Incognito…':'Sending website address to Chromium…');
   try{
-    const result=await desktop('navigate',{url:$('url').value});
+    const result=await desktop(incognito?'navigate-incognito':'navigate',{url:$('url').value});
     $('url').value=result.url;
-    setMessage('Website address sent. Chromium is loading it.');
+    setMessage(incognito?'Incognito address sent to Chromium.':'Website address sent. Chromium is loading it.');
     if(rfb&&connected)rfb.focus();
   }catch(error){setMessage(error.message);}
+}
+$('address-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  navigate();
 });
+$('incognito').onclick=()=>navigate(true);
 $('devtools').onclick=async()=>{
   try{await desktop('devtools');if(rfb&&connected)rfb.focus();}
   catch(error){setMessage(error.message);}

@@ -204,10 +204,10 @@ while True:
 
     async def run_desktop(self, args, input_data=None, output_limit=65536,
                           capture=False, timeout=6):
-        """Run only fixed, allowlisted X commands, as the disposable browser user."""
+        """Run only fixed, allowlisted desktop commands, as the disposable browser user."""
         if self.env is None or self.directory is None:
             raise RuntimeError("Desktop environment is unavailable.")
-        if args[0] not in ("xdotool", "xclip"):
+        if args[0] not in ("xdotool", "xclip", "chromium"):
             raise RuntimeError("Unsupported desktop command.")
         proc = await asyncio.create_subprocess_exec(
             *args, env=self.env, cwd=str(self.directory), user=UID, group=GID,
@@ -263,6 +263,15 @@ while True:
     async def desktop_key(self, key):
         await self.run_desktop(["xdotool", "key", "--clearmodifiers", key])
 
+    async def release_modifiers(self):
+        # Clear held X11 modifiers; do not use --clearmodifiers, which
+        # would restore the very keys that need to stay released.
+        await self.run_desktop([
+            "xdotool", "keyup", "Control_L", "Control_R", "Shift_L",
+            "Shift_R", "Alt_L", "Alt_R", "Super_L", "Super_R",
+            "Meta_L", "Meta_R"
+        ])
+
     async def focus_browser(self):
         result = await self.run_desktop(
             ["xdotool", "search", "--onlyvisible", "--class", "[Cc]hromium"],
@@ -294,6 +303,17 @@ while True:
         await self.desktop_key("ctrl+v")
         await asyncio.sleep(0.25)
         await self.desktop_key("Return")
+
+    async def open_incognito(self, url):
+        # Chromium's single-instance mechanism forwards this request to the
+        # running browser for the SAME user-data-dir. No restart, new profile,
+        # shell interpolation or remote-debugging port is needed.
+        await self.focus_browser()
+        args = ["chromium", "--user-data-dir=" + str(self.directory / "profile")]
+        if os.getenv("CHROMIUM_NO_SANDBOX", "1") == "1":
+            args.append("--no-sandbox")
+        args.extend(["--incognito", url])
+        await self.run_desktop(args, timeout=15)
 
     async def wait_for(self, predicate, process, name, timeout=15):
         end = now() + timeout
@@ -635,9 +655,12 @@ async def desktop_action(request):
         if B.state != "running" or data.get("generation") != B.generation:
             raise web.HTTPConflict(text="The browser session has changed. Refresh the screen.")
         try:
-            if name == "navigate":
+            if name in ("navigate", "navigate-incognito"):
                 url = normalize_url(data.get("url"))
-                await B.open_url(url)
+                if name == "navigate-incognito":
+                    await B.open_incognito(url)
+                else:
+                    await B.open_url(url)
                 return web.json_response({"ok": True, "url": url})
             if name in ("clipboard-set", "clipboard-paste"):
                 value = data.get("text")
@@ -684,6 +707,18 @@ async def vnc(request):
                                timeout=2, compress=False)
     if not ws.can_prepare(request).ok:
         raise web.HTTPBadRequest(text="Expected WebSocket upgrade.")
+
+    # A dropped connection may have left keys held in X11. Clear them
+    # before the new viewer can send keyboard events. Serialize with
+    # desktop actions and verify that the browser generation is unchanged.
+    async with B.lock:
+        if (not session(request) or B.state != "running" or
+                requested_generation != B.generation):
+            raise web.HTTPConflict(text="Browser session changed.")
+        try:
+            await B.release_modifiers()
+        except (RuntimeError, OSError, asyncio.TimeoutError):
+            LOG.warning("Could not clear modifiers before screen connection.")
 
     writer = None
     relay = None
